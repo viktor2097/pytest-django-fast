@@ -7,16 +7,23 @@ Creates a realistic multi-file Django test suite in ``tmp_path`` and runs real
 - 4-way sharding of large pure-function files AND safety fallback when a large
   file contains a module-scoped fixture;
 - failure propagation, collection error reporting, and ``--maxfail`` early stop;
-- item-level fallback for ``-m e2e``;
-- custom ``pytest_django_fast_*`` extension hooks;
-- ``--create-db`` cloning once in parent without workers re-migrating.
+- dead-worker detection (``SIGKILL``, premature ``os._exit(0)``/``os._exit(1)``,
+  all-worker death in item-level mode, and exceptions in ``worker_init``);
+- native pytest reporting integration (``--junitxml``, ``--lf``, ``-rs``,
+  ``--durations``, and ``coverage`` / ``pytest-cov``);
+- automatic stale-worker fingerprint detection without ``--create-db``;
+- ``--fast-db-suffix=ephemeral`` isolation and cleanup;
+- custom ``pytest_django_fast_*`` extension hooks.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -57,7 +64,11 @@ def _drop_test_dbs(prefix: str) -> None:
     admin = _open_maintenance_connection(connection)
     try:
         with admin.cursor() as cur:
-            for db in [prefix, *(f"{prefix}_gw{i}" for i in range(4))]:
+            cur.execute(
+                "SELECT datname FROM pg_database WHERE datname = %s OR datname LIKE %s",
+                (prefix, f"{prefix}_%"),
+            )
+            for (db,) in cur.fetchall():
                 cur.execute(
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                     "WHERE datname = %s AND pid <> pg_backend_pid()",
@@ -80,8 +91,16 @@ def sample_suite(tmp_path: Path):
         "    e2e: slow browser tests\n"
     )
 
-    # Shared module to verify monkeypatch teardown happens BEFORE the next file imports.
-    (tmp_path / "shared_target.py").write_text("def real_fn():\n    return 'real'\n")
+    # Shared module to verify monkeypatch teardown happens BEFORE the next file
+    # imports AND to test forked worker coverage merging.
+    (tmp_path / "shared_target.py").write_text(
+        "def real_fn():\n"
+        "    return 'real'\n\n"
+        "def worker_only_helper(flag: bool) -> int:\n"
+        "    if flag:\n"
+        "        return 101\n"
+        "    return 202\n"
+    )
 
     suite = tmp_path / "suite"
     suite.mkdir()
@@ -108,6 +127,7 @@ def sample_suite(tmp_path: Path):
             f"def test_patch_{i}(monkeypatch, db):\n"
             "    monkeypatch.setattr(shared_target, 'real_fn', lambda: 'patched')\n"
             "    assert shared_target.real_fn() == 'patched'\n"
+            f"    assert shared_target.worker_only_helper({i % 2 == 0!r}) in (101, 202)\n"
             "    assert Category.objects.count() == 2\n"
             "    Item.objects.create(category=Category.objects.first(), title='x')\n"
         )
@@ -178,7 +198,7 @@ def test_prefork_parallel_collection_sharding_isolation_and_hooks(sample_suite):
     assert res.returncode == 0, res.stdout + "\n" + res.stderr
     assert "(parallel collection)" in res.stdout
     # 13 patch + 13 read + 8 sharded + 4 module-scoped = 38 tests.
-    assert "38 passed, 0 failed, 0 skipped, 0 errors" in res.stdout
+    assert "38 passed" in res.stdout
     assert "[django-fast profile] slowest 20 items:" in res.stdout
 
     # Module-scoped fixture in >2 KB file must have run ONCE, not 4 times.
@@ -194,7 +214,7 @@ def test_prefork_parallel_collection_sharding_isolation_and_hooks(sample_suite):
     mod_count_file.unlink()
     res2 = _run_pytest(project_dir, "--fast-prefork=3", "-m", "not e2e", db_name=db_name)
     assert res2.returncode == 0, res2.stdout + "\n" + res2.stderr
-    assert "38 passed, 0 failed, 0 skipped, 0 errors" in res2.stdout
+    assert "38 passed" in res2.stdout
     assert len(mod_count_file.read_text().splitlines()) == 1
 
 
@@ -204,7 +224,7 @@ def test_prefork_item_level_fallback_for_e2e_marker(sample_suite):
     assert res.returncode == 0, res.stdout + "\n" + res.stderr
     assert "collected 6 items" in res.stdout
     assert "6 chunks" in res.stdout
-    assert "6 passed, 0 failed, 0 skipped, 0 errors" in res.stdout
+    assert "6 passed" in res.stdout
 
 
 def test_prefork_reports_failures_collection_errors_and_maxfail(sample_suite):
@@ -220,9 +240,9 @@ def test_prefork_reports_failures_collection_errors_and_maxfail(sample_suite):
     )
     assert res.returncode != 0
     assert "FAILED suite/test_zzz_fail.py::test_will_fail" in res.stdout
-    assert "[collect]" in res.stdout
+    assert "ERROR collecting suite/test_zzz_broken.py" in res.stdout
     assert "1 failed" in res.stdout
-    assert "1 errors" in res.stdout
+    assert "1 error" in res.stdout
 
     # --maxfail=1 stops early without running all 38 passing tests.
     (suite / "test_zzz_broken.py").unlink()
@@ -230,3 +250,160 @@ def test_prefork_reports_failures_collection_errors_and_maxfail(sample_suite):
     res_mf = _run_pytest(project_dir, "--fast-prefork=2", "-x", "-m", "not e2e", db_name=db_name)
     assert res_mf.returncode != 0
     assert "failed" in res_mf.stdout
+
+
+def test_prefork_dead_worker_never_gives_green_run(sample_suite):
+    project_dir, db_name = sample_suite
+    suite = project_dir / "suite"
+
+    # 1. Worker killed by SIGKILL (OOM-kill equivalent) during a test.
+    killer_file = suite / "test_zzz_sigkill.py"
+    killer_file.write_text(
+        "import os, signal\ndef test_oom_sigkill():\n    os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    junit_kill = project_dir / "junit_sigkill.xml"
+    res = _run_pytest(
+        project_dir,
+        "--fast-prefork=3",
+        "--create-db",
+        "-m",
+        "not e2e",
+        f"--junitxml={junit_kill}",
+        db_name=db_name,
+    )
+    assert res.returncode != 0, f"SIGKILLed worker produced green run!\n{res.stdout}"
+    assert "SIGKILL" in res.stdout
+    assert "test_oom_sigkill" in res.stdout
+    tree = ET.parse(junit_kill)
+    ts = tree.find(".//testsuite")
+    assert ts is not None
+    assert int(ts.attrib["failures"]) >= 1
+
+    # 2. Worker exits prematurely with os._exit(0) — must STILL fail!
+    killer_file.write_text("import os\ndef test_premature_exit_zero():\n    os._exit(0)\n")
+    res_zero = _run_pytest(project_dir, "--fast-prefork=3", "-m", "not e2e", db_name=db_name)
+    assert res_zero.returncode != 0, f"os._exit(0) worker produced green run!\n{res_zero.stdout}"
+    assert "prematurely" in res_zero.stdout
+    assert "test_premature_exit_zero" in res_zero.stdout
+
+    # 3. ALL workers die in item-level mode (-m e2e) — must STILL fail!
+    killer_file.unlink()
+    (suite / "test_e2e_sample.py").write_text(
+        "import os, pytest\n"
+        "@pytest.mark.e2e\n"
+        "@pytest.mark.parametrize('n', range(4))\n"
+        "def test_all_workers_die(n):\n"
+        "    os._exit(1)\n"
+    )
+    res_all = _run_pytest(project_dir, "--fast-prefork=2", "-m", "e2e", db_name=db_name)
+    assert res_all.returncode != 0, f"All-worker crash gave green run!\n{res_all.stdout}"
+    assert "exited unexpectedly with code 1" in res_all.stdout
+
+    # 4. Exception raised inside pytest_django_fast_worker_init (_init_worker).
+    (suite / "conftest.py").write_text(
+        "def pytest_django_fast_worker_init(config, worker_id):\n"
+        "    if worker_id == 1:\n"
+        "        raise RuntimeError('worker_init_kaboom')\n"
+    )
+    res_init = _run_pytest(project_dir, "--fast-prefork=3", "-m", "not e2e", db_name=db_name)
+    assert res_init.returncode != 0, f"worker_init crash gave green run!\n{res_init.stdout}"
+    assert "worker_init_kaboom" in res_init.stdout
+
+
+def test_prefork_junitxml_lastfailed_durations_extra_summary_and_coverage(sample_suite):
+    project_dir, db_name = sample_suite
+    suite = project_dir / "suite"
+
+    (suite / "test_zzz_meta.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.skip(reason='custom_skip_reason_xyz')\n"
+        "def test_skipped_case():\n"
+        "    pass\n"
+        "def test_expected_fail_for_lf():\n"
+        "    assert 'expected' == 'actual'\n"
+    )
+    junit_path = project_dir / "junit.xml"
+    extra = [
+        "--fast-prefork=3",
+        "--create-db",
+        "-m",
+        "not e2e",
+        f"--junitxml={junit_path}",
+        "--durations=5",
+        "-rs",
+    ]
+    has_cov = importlib.util.find_spec("pytest_cov") is not None
+    if has_cov:
+        extra.extend(["--cov=shared_target", "--cov-report=term-missing"])
+
+    res = _run_pytest(project_dir, *extra, db_name=db_name)
+    assert res.returncode != 0
+    assert "38 passed" in res.stdout
+    assert "1 skipped" in res.stdout
+    assert "1 failed" in res.stdout
+    # -rs extra summary and --durations both reach parent TerminalReporter.
+    assert "custom_skip_reason_xyz" in res.stdout
+    assert "slowest 5 durations" in res.stdout
+
+    # --junitxml has all 40 testcases recorded.
+    tree = ET.parse(junit_path)
+    ts = tree.find(".//testsuite")
+    assert ts is not None
+    assert int(ts.attrib["tests"]) == 40
+    assert int(ts.attrib["failures"]) == 1
+    assert int(ts.attrib["skipped"]) == 1
+
+    # Coverage executed only inside forked workers is merged into parent report.
+    if has_cov:
+        assert "shared_target.py" in res.stdout
+        assert "100%" in res.stdout
+
+    # --lf cached the failing nodeid and re-runs ONLY that test.
+    lf_cache = project_dir / ".pytest_cache" / "v" / "cache" / "lastfailed"
+    assert lf_cache.is_file()
+    lastfailed = json.loads(lf_cache.read_text())
+    assert "suite/test_zzz_meta.py::test_expected_fail_for_lf" in lastfailed
+
+    # Fix the failing test and verify --lf runs only that 1 test and passes.
+    (suite / "test_zzz_meta.py").write_text(
+        "def test_expected_fail_for_lf():\n    assert 'ok' == 'ok'\n"
+    )
+    res_lf = _run_pytest(project_dir, "--fast-prefork=3", "--lf", "-m", "not e2e", db_name=db_name)
+    assert res_lf.returncode == 0, res_lf.stdout + "\n" + res_lf.stderr
+    assert "1 passed" in res_lf.stdout
+
+
+def test_prefork_ephemeral_db_suffix_isolates_and_cleans_up(sample_suite):
+    project_dir, db_name = sample_suite
+
+    res = _run_pytest(
+        project_dir,
+        "--fast-prefork=2",
+        "--fast-db-suffix=ephemeral",
+        "-m",
+        "e2e",
+        db_name=db_name,
+    )
+    assert res.returncode == 0, res.stdout + "\n" + res.stderr
+    assert "6 passed" in res.stdout
+
+    # Verify ephemeral pid_* databases were dropped on exit.
+    os.environ["DJANGO_SETTINGS_MODULE"] = "tests.sample_project.settings"
+    import django
+
+    django.setup()
+    from django.db import connection
+
+    from pytest_django_fast.db_clone import _open_maintenance_connection
+
+    admin = _open_maintenance_connection(connection)
+    try:
+        with admin.cursor() as cur:
+            cur.execute(
+                "SELECT datname FROM pg_database WHERE datname LIKE %s",
+                (f"{db_name}_pid_%",),
+            )
+            leftovers = [row[0] for row in cur.fetchall()]
+            assert leftovers == []
+    finally:
+        admin.close()

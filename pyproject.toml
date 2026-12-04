@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pytest-django-fast"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Fast PostgreSQL test resets, migration-fingerprint --reuse-db, and pre-fork parallel execution for pytest-django"
 readme = "README.md"
 license = "BSD-3-Clause"

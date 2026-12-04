@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
 import warnings
 
 import pytest
 
+from pytest_django_fast.db_clone import (
+    drop_worker_databases,
+    resolve_db_suffix,
+    template_db_name,
+)
 from pytest_django_fast.db_reset import install_fast_db_patches
 from pytest_django_fast.prefork import PreForkConfig, PreForkRunner, parse_worker_count
 
@@ -31,6 +37,15 @@ class _HookSpecs:
         """Called once inside each forked worker before executing tests."""
 
 
+class _EphemeralDbCleanup:
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        from django.db import connections
+
+        connections.close_all()
+        with contextlib.suppress(Exception):
+            drop_worker_databases(0, include_template=True)
+
+
 def pytest_addhooks(pluginmanager: pytest.PytestPluginManager) -> None:
     pluginmanager.add_hookspecs(_HookSpecs)
 
@@ -44,6 +59,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         metavar="N|auto",
         help="Run tests in N pre-forked workers (or 'auto' for cpu_count) with "
         "parallel post-fork collection and automatic FILE_COPY DB cloning.",
+    )
+    group.addoption(
+        "--fast-db-suffix",
+        action="store",
+        default=None,
+        metavar="NAME|auto|ephemeral",
+        help="Isolate PostgreSQL test/worker DB names with a suffix ('auto' hashes "
+        "rootdir per worktree, 'ephemeral' uses PID and drops DBs on exit, or pass "
+        "an explicit name).",
     )
     group.addoption(
         "--fast-chunk-size",
@@ -76,6 +100,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type="bool",
         default=True,
         help="Enable PostgreSQL _test_snapshot fast reset and --reuse-db fingerprinting.",
+    )
+    parser.addini(
+        "fast_db_suffix",
+        type="string",
+        default="",
+        help="Default PostgreSQL test/worker DB isolation suffix ('auto', 'ephemeral', or name).",
     )
     parser.addini(
         "fast_extra_schemas",
@@ -141,6 +171,22 @@ def _is_xdist_active(config: pytest.Config) -> bool:
     return bool(numprocesses) or bool(os.environ.get("PYTEST_XDIST_WORKER"))
 
 
+def _apply_db_suffix_to_settings(db_suffix: str, *, n_workers: int = 0) -> None:
+    from django.conf import settings
+    from django.db import connections
+
+    if not settings.configured:
+        return
+    for alias, cfg in settings.DATABASES.items():
+        if (cfg.get("TEST") or {}).get("MIRROR"):
+            continue
+        if connections[alias].vendor != "postgresql":
+            continue
+        suffixed = template_db_name(alias, db_suffix=db_suffix, n_workers=n_workers)
+        cfg.setdefault("TEST", {})["NAME"] = suffixed
+        connections[alias].settings_dict.setdefault("TEST", {})["NAME"] = suffixed
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_configure(config: pytest.Config) -> None:
     t_start = time.perf_counter()
@@ -166,35 +212,48 @@ def pytest_configure(config: pytest.Config) -> None:
             restart_identity=restart_identity,
         )
 
+    raw_suffix = (
+        config.getoption("fast_db_suffix")
+        or os.environ.get("PYTEST_DJANGO_FAST_DB_SUFFIX")
+        or str(config.getini("fast_db_suffix") or "")
+    )
+    db_suffix, ephemeral_db = resolve_db_suffix(raw_suffix, rootpath=config.rootpath)
+
     raw_prefork = config.getoption("fast_prefork")
-    if not raw_prefork:
+    use_prefork = False
+    n_workers = 0
+    if raw_prefork:
+        if _is_xdist_active(config):
+            warnings.warn(
+                "pytest-django-fast: ignoring --fast-prefork because pytest-xdist is active.",
+                stacklevel=1,
+            )
+        elif not hasattr(os, "fork"):
+            warnings.warn(
+                "pytest-django-fast: os.fork() is unavailable on this platform; "
+                "falling back to single-process execution.",
+                stacklevel=1,
+            )
+        else:
+            n_workers = parse_worker_count(raw_prefork)
+            use_prefork = n_workers > 1
+
+    if not use_prefork:
+        if db_suffix:
+            xdist_n = getattr(config.option, "numprocesses", None)
+            reserve_n = int(xdist_n) if isinstance(xdist_n, int) and xdist_n > 0 else 16
+            _apply_db_suffix_to_settings(
+                db_suffix,
+                n_workers=(reserve_n if _is_xdist_active(config) else 0),
+            )
+            if ephemeral_db and not _is_xdist_active(config):
+                config.pluginmanager.register(
+                    _EphemeralDbCleanup(),
+                    "_pytest_django_fast_ephemeral_cleanup",
+                )
         return
 
-    if _is_xdist_active(config):
-        warnings.warn(
-            "pytest-django-fast: ignoring --fast-prefork because pytest-xdist is active.",
-            stacklevel=1,
-        )
-        return
-
-    if not hasattr(os, "fork"):
-        warnings.warn(
-            "pytest-django-fast: os.fork() is unavailable on this platform; "
-            "falling back to single-process execution.",
-            stacklevel=1,
-        )
-        return
-
-    n_workers = parse_worker_count(raw_prefork)
-    if n_workers <= 1:
-        return
-
-    # Capture --create-db for parent template creation + FILE_COPY cloning;
-    # forked workers always connect to their freshly cloned worker DBs via --reuse-db.
     create_db = bool(getattr(config.option, "create_db", False))
-    if not create_db and hasattr(config.option, "reuse_db"):
-        config.option.reuse_db = True
-
     try:
         shard_min_kb = int(str(config.getini("fast_shard_min_kb") or "80").strip())
     except ValueError:
@@ -204,6 +263,9 @@ def pytest_configure(config: pytest.Config) -> None:
         n_workers=n_workers,
         chunk_size=config.getoption("fast_chunk_size"),
         create_db=create_db,
+        fast_db=fast_db_enabled,
+        db_suffix=db_suffix,
+        ephemeral_db=ephemeral_db,
         profile=bool(
             config.getoption("fast_profile") or os.environ.get("PYTEST_DJANGO_FAST_PROFILE")
         ),

@@ -10,14 +10,19 @@ sharing, and ``os.fork()``s N worker processes:
 * For large multi-file suites, workers steal and collect individual test files
   in parallel via ``session.perform_collect()`` (automatically sharding large
   pure-function files so no single file pins a worker tail).
-* For small suites, ``::`` nodeids, or configured item-level markers/paths
-  (such as parametrized browser E2E smoke tests), the parent collects upfront
-  and distributes balanced item chunks while keeping class/module/package
-  fixtures on the same worker.
+* For small suites, ``::`` nodeids, ``--lf`` runs, or configured item-level
+  markers/paths (such as parametrized browser E2E smoke tests), the parent
+  collects upfront and distributes balanced item chunks while keeping
+  class/module/package fixtures on the same worker.
 * Passing ``session`` as ``nextitem`` on the last item of each chunk tears down
   all function/class/module fixtures (including ``monkeypatch``) *before*
   claiming or importing the next file, while keeping session-scoped fixtures
   (``django_db_setup``, browser sessions) alive for the entire worker lifetime.
+* Workers stream pytest-serialized ``TestReport`` / ``CollectReport`` messages
+  over length-prefixed pipes so the parent replays real pytest hooks
+  (``--junitxml``, ``--lf``, ``-r``, ``--durations``, live progress, hang
+  diagnosis, and ``coverage.py`` / ``pytest-cov`` merging). Any worker dying by
+  signal, OOM, premature exit, or startup exception fails the session cleanly.
 """
 
 from __future__ import annotations
@@ -31,25 +36,33 @@ import multiprocessing
 import os
 import pickle
 import random
+import selectors
 import shutil
 import signal
+import struct
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 from _pytest.tmpdir import TempPathFactory
 from django.db import connections
 
-from pytest_django_fast.db_clone import _base_test_db_name, ensure_worker_databases
+from pytest_django_fast.db_clone import (
+    drop_worker_databases,
+    ensure_worker_databases,
+    worker_db_name,
+)
 
 # pytest-django attaches this class-scoped autouse fixture to every test item
 # to support unittest.TestCase; it holds no user-defined shared state across
 # plain pytest functions, so ignoring it allows large function-only files to
 # shard cleanly across workers.
 _BUILTIN_SHARED_FIXTURES = frozenset({"_django_setup_unittest"})
+_FRAME_HDR = struct.Struct(">I")
 
 
 @dataclass(frozen=True)
@@ -57,6 +70,9 @@ class PreForkConfig:
     n_workers: int
     chunk_size: int | None = None
     create_db: bool = False
+    fast_db: bool = True
+    db_suffix: str | None = None
+    ephemeral_db: bool = False
     profile: bool = False
     prewarm_modules: tuple[str, ...] = ()
     priority_patterns: tuple[str, ...] = ("migration",)
@@ -65,6 +81,81 @@ class PreForkConfig:
     single_item_markers: tuple[str, ...] = ("e2e",)
     shard_min_bytes: int = 80 * 1024
     shard_count: int = 4
+
+
+@dataclass
+class _WorkerState:
+    wid: int
+    pid: int
+    r_fd: int
+    buf: bytearray = field(default_factory=bytearray)
+    active_nodeid: str | None = None
+    active_unit: str | None = None
+    seen_call: bool = False
+    done_stats: dict | None = None
+    error_reported: bool = False
+    eof: bool = False
+
+
+def _write_frame(fd: int, msg: object) -> None:
+    payload = pickle.dumps(msg, protocol=pickle.HIGHEST_PROTOCOL)
+    data = memoryview(_FRAME_HDR.pack(len(payload)) + payload)
+    written = 0
+    total = len(data)
+    while written < total:
+        n = os.write(fd, data[written:])
+        if n <= 0:
+            raise BrokenPipeError("Short write to parent report pipe")
+        written += n
+
+
+def _extract_worker_coverage() -> bytes | None:
+    cov_mod = sys.modules.get("coverage")
+    if cov_mod is None:
+        return None
+    try:
+        cov = cov_mod.Coverage.current()
+        if cov is None:
+            return None
+        cov.stop()
+        fresh = cov_mod.CoverageData(no_disk=True)
+        cov._data = fresh
+        collector = getattr(cov, "_collector", None)
+        if collector is not None and hasattr(collector, "covdata"):
+            collector.covdata = fresh
+        return cov.get_data().dumps()
+    except Exception:
+        return None
+
+
+def _merge_worker_coverage(raw_bytes: bytes) -> None:
+    cov_mod = sys.modules.get("coverage")
+    if cov_mod is None:
+        return
+    try:
+        cov = cov_mod.Coverage.current()
+        if cov is None:
+            return
+        tmp = cov_mod.CoverageData(no_disk=True)
+        tmp.loads(raw_bytes)
+        cov.get_data().update(tmp)
+    except Exception:
+        pass
+
+
+def _describe_exit_status(wid: int, pid: int, exit_code: int, *, missing_done: bool) -> str:
+    if exit_code < 0:
+        sig = -exit_code
+        try:
+            sig_name = signal.Signals(sig).name
+        except ValueError:
+            sig_name = f"SIG{sig}"
+        return f"Worker gw{wid} (pid {pid}) was killed by signal {sig} ({sig_name})"
+    if exit_code > 0:
+        return f"Worker gw{wid} (pid {pid}) exited unexpectedly with code {exit_code}"
+    if missing_done:
+        return f"Worker gw{wid} (pid {pid}) exited prematurely without finishing its run"
+    return f"Worker gw{wid} (pid {pid}) crashed"
 
 
 def parse_worker_count(raw: str) -> int:
@@ -144,6 +235,13 @@ def discover_test_work_units(
     raw_args = list(config.args)
     if any("::" in a for a in raw_args):
         return None
+
+    # When `--lf` has cached failures, fall back to upfront collection so
+    # LFPlugin narrows down to only the failing items before forking.
+    if getattr(config.option, "lf", False):
+        cache = getattr(config, "cache", None)
+        if cache is not None and cache.get("cache/lastfailed", None):
+            return None
 
     # If the user explicitly selected an item-level marker (e.g. `-m e2e` rather
     # than `-m "not e2e"`), fall back to upfront item-level collection so
@@ -286,6 +384,8 @@ class PreForkRunner:
         self.pf_config = pf_config
         self.t_start = t_start
         self._deferred_units: list[tuple[str, int, int]] | None = None
+        self._worker_stats: list[dict] = []
+        self._run_wall: float = 0.0
 
     def pytest_collection(self, session: pytest.Session) -> list[pytest.Item] | None:
         if self.pf_config.n_workers <= 1 or not hasattr(os, "fork"):
@@ -340,9 +440,46 @@ class PreForkRunner:
             session,
             n_workers=n_workers,
             worker_fn=lambda wid, w_fd, next_idx, fail_cnt: self._run_item_worker(
-                session, groups, next_idx, fail_cnt, wid, w_fd
+                session, groups, next_idx, fail_cnt, wid, w_fd, n_workers
             ),
         )
+
+    def pytest_terminal_summary(
+        self,
+        terminalreporter,
+        exitstatus: int,
+        config: pytest.Config,
+    ) -> None:
+        if not self._worker_stats:
+            return
+
+        if self.pf_config.profile:
+            all_durs: list[tuple[float, str, int]] = []
+            for r in self._worker_stats:
+                for dur, nodeid in r.get("durations", []):
+                    all_durs.append((dur, nodeid, r["wid"]))
+            all_durs.sort(reverse=True)
+            terminalreporter.write_line("\n[django-fast profile] slowest 20 items:")
+            for dur, nodeid, wid in all_durs[:20]:
+                terminalreporter.write_line(f"  {dur:6.2f}s  gw{wid:<2d}  {nodeid}")
+            terminalreporter.write_line("[django-fast profile] per-worker wall:")
+            for r in sorted(self._worker_stats, key=lambda x: -x["wall"]):
+                terminalreporter.write_line(
+                    f"  gw{r['wid']:<2d}: {r['wall']:5.2f}s "
+                    f"({r['passed']} tests, collect={r.get('collect_wall', 0):.2f}s)"
+                )
+
+        if not getattr(config.option, "quiet", 0) or self.pf_config.profile:
+            worker_times = [r["wall"] for r in self._worker_stats]
+            wt_str = (
+                f"{min(worker_times):.2f}/"
+                f"{sorted(worker_times)[len(worker_times) // 2]:.2f}/"
+                f"{max(worker_times):.2f}s"
+            )
+            terminalreporter.write_line(
+                f"[django-fast] {len(self._worker_stats)} workers "
+                f"(min/med/max: {wt_str}) in {self._run_wall:.2f}s"
+            )
 
     def _run_parallel_files(
         self, session: pytest.Session, work_units: list[tuple[str, int, int]]
@@ -359,9 +496,92 @@ class PreForkRunner:
             session,
             n_workers=n_workers,
             worker_fn=lambda wid, w_fd, next_idx, fail_cnt: self._run_file_worker(
-                session, work_units, next_idx, fail_cnt, wid, w_fd
+                session, work_units, next_idx, fail_cnt, wid, w_fd, n_workers
             ),
         )
+
+    def _emit_worker_crash(
+        self,
+        session: pytest.Session,
+        ws: _WorkerState,
+        message: str,
+    ) -> None:
+        if ws.active_nodeid:
+            nodeid = ws.active_nodeid
+            fspath = nodeid.split("::", 1)[0]
+            when = "teardown" if ws.seen_call else "call"
+            rep = pytest.TestReport(
+                nodeid=nodeid,
+                location=(fspath, None, nodeid),
+                keywords={},
+                outcome="failed",
+                longrepr=message,
+                when=when,
+            )
+            rep.worker_id = f"gw{ws.wid}"
+            session.config.hook.pytest_runtest_logreport(report=rep)
+            if when == "call":
+                td = pytest.TestReport(
+                    nodeid=nodeid,
+                    location=(fspath, None, nodeid),
+                    keywords={},
+                    outcome="passed",
+                    longrepr=None,
+                    when="teardown",
+                )
+                td.worker_id = f"gw{ws.wid}"
+                session.config.hook.pytest_runtest_logreport(report=td)
+        else:
+            rep = pytest.CollectReport(
+                nodeid=ws.active_unit or f"gw{ws.wid}",
+                outcome="failed",
+                longrepr=message,
+                result=[],
+            )
+            session.config.hook.pytest_collectreport(report=rep)
+
+    def _handle_worker_message(
+        self,
+        session: pytest.Session,
+        ws: _WorkerState,
+        msg: tuple,
+    ) -> None:
+        kind = msg[0]
+        if kind == "testreport":
+            rep = session.config.hook.pytest_report_from_serializable(
+                config=session.config, data=msg[1]
+            )
+            if rep is not None:
+                rep.worker_id = f"gw{ws.wid}"
+                if rep.when == "call":
+                    ws.seen_call = True
+                elif rep.when == "teardown":
+                    ws.active_nodeid = None
+                    ws.seen_call = False
+                session.config.hook.pytest_runtest_logreport(report=rep)
+        elif kind == "start":
+            ws.active_nodeid = msg[1]
+            ws.seen_call = False
+        elif kind == "unit":
+            ws.active_unit = msg[1]
+        elif kind == "collected":
+            if self._deferred_units is not None:
+                session.testscollected += msg[1]
+        elif kind == "collectreport":
+            rep = session.config.hook.pytest_report_from_serializable(
+                config=session.config, data=msg[1]
+            )
+            if rep is not None:
+                session.config.hook.pytest_collectreport(report=rep)
+        elif kind == "coverage":
+            _merge_worker_coverage(msg[1])
+        elif kind == "worker_error":
+            ws.error_reported = True
+            self._emit_worker_crash(session, ws, msg[1])
+        elif kind == "done":
+            ws.done_stats = msg[1]
+            ws.active_nodeid = None
+            ws.seen_call = False
 
     def _fork_and_run(
         self,
@@ -377,96 +597,133 @@ class PreForkRunner:
                 config=session.config, alias=alias
             ),
             pytest_config=session.config,
+            db_suffix=self.pf_config.db_suffix,
+            use_fast_db=self.pf_config.fast_db,
         )
-        _prewarm_parent(session.config, self.pf_config)
-
-        connections.close_all()
-        gc.collect()
-        if hasattr(gc, "freeze"):
-            gc.freeze()
-
-        next_idx = multiprocessing.Value("i", 0)
-        fail_cnt = multiprocessing.Value("i", 0)
-        pipes: list[int] = []
-        pids: list[int] = []
-
         try:
-            for wid in range(n_workers):
-                r_fd, w_fd = os.pipe()
-                pid = os.fork()
-                if pid == 0:
-                    os.close(r_fd)
-                    worker_fn(wid, w_fd, next_idx, fail_cnt)
-                else:
-                    os.close(w_fd)
-                    pipes.append(r_fd)
-                    pids.append(pid)
+            _prewarm_parent(session.config, self.pf_config)
 
-            results = []
-            for r_fd in pipes:
-                with os.fdopen(r_fd, "rb") as rf:
-                    raw = rf.read()
-                if raw:
-                    results.append(pickle.loads(raw))
-            for pid in pids:
-                os.waitpid(pid, 0)
-        except KeyboardInterrupt:
-            for pid in pids:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGTERM)
-            for pid in pids:
-                with contextlib.suppress(ChildProcessError):
-                    os.waitpid(pid, 0)
-            raise
+            connections.close_all()
+            gc.collect()
+            if hasattr(gc, "freeze"):
+                gc.freeze()
 
-        tot_passed = sum(r["passed"] for r in results)
-        tot_failed = sum(r["failed"] for r in results)
-        tot_skipped = sum(r["skipped"] for r in results)
-        tot_errors = sum(r["errors"] for r in results)
-        tot_collected = sum(r.get("collected", 0) for r in results)
-        worker_times = [r["wall"] for r in results]
-        wall = time.perf_counter() - self.t_start
+            next_idx = multiprocessing.Value("i", 0)
+            fail_cnt = multiprocessing.Value("i", 0)
+            workers: list[_WorkerState] = []
+            sel = selectors.DefaultSelector()
 
-        for r in results:
-            for nodeid, text in r["failures"]:
-                print(f"\n{'=' * 72}\nFAILED {nodeid}\n{'=' * 72}\n{text}", flush=True)
+            try:
+                for wid in range(n_workers):
+                    r_fd, w_fd = os.pipe()
+                    pid = os.fork()
+                    if pid == 0:
+                        os.close(r_fd)
+                        for prev in workers:
+                            os.close(prev.r_fd)
+                        worker_fn(wid, w_fd, next_idx, fail_cnt)
+                        # Unreachable; safeguard against unexpected return.
+                        os._exit(1)
+                    else:
+                        os.close(w_fd)
+                        ws = _WorkerState(wid=wid, pid=pid, r_fd=r_fd)
+                        workers.append(ws)
+                        sel.register(r_fd, selectors.EVENT_READ, ws)
 
-        if self.pf_config.profile:
-            all_durs: list[tuple[float, str, int]] = []
-            for r in results:
-                for dur, nodeid in r.get("durations", []):
-                    all_durs.append((dur, nodeid, r["wid"]))
-            all_durs.sort(reverse=True)
-            print("\n[django-fast profile] slowest 20 items:", flush=True)
-            for dur, nodeid, wid in all_durs[:20]:
-                print(f"  {dur:6.2f}s  gw{wid:<2d}  {nodeid}", flush=True)
-            print("[django-fast profile] per-worker wall:", flush=True)
-            for r in sorted(results, key=lambda x: -x["wall"]):
-                print(
-                    f"  gw{r['wid']:<2d}: {r['wall']:5.2f}s "
-                    f"({r['passed']} tests, collect={r.get('collect_wall', 0):.2f}s)",
-                    flush=True,
-                )
+                while sel.get_map():
+                    try:
+                        events = sel.select()
+                    except InterruptedError:
+                        continue
+                    for key, _ in events:
+                        ws = key.data
+                        chunk = os.read(ws.r_fd, 65536)
+                        if not chunk:
+                            ws.eof = True
+                            sel.unregister(ws.r_fd)
+                            os.close(ws.r_fd)
+                            continue
+                        ws.buf.extend(chunk)
+                        buf = ws.buf
+                        pos = 0
+                        blen = len(buf)
+                        while blen - pos >= 4:
+                            (frame_len,) = _FRAME_HDR.unpack_from(buf, pos)
+                            end = pos + 4 + frame_len
+                            if end > blen:
+                                break
+                            msg = pickle.loads(memoryview(buf)[pos + 4 : end])
+                            pos = end
+                            self._handle_worker_message(session, ws, msg)
+                        if pos:
+                            del buf[:pos]
 
-        wt_str = (
-            f"{min(worker_times):.2f}/"
-            f"{sorted(worker_times)[len(worker_times) // 2]:.2f}/"
-            f"{max(worker_times):.2f}s"
-            if worker_times
-            else "n/a"
-        )
-        print(
-            f"\n[django-fast] {tot_passed} passed, {tot_failed} failed, "
-            f"{tot_skipped} skipped, {tot_errors} errors in {wall:.2f}s "
-            f"(workers min/med/max: {wt_str})",
-            flush=True,
-        )
-        if tot_collected:
-            session.testscollected = tot_collected
-        session.testsfailed = tot_failed + tot_errors
-        return True
+                for ws in workers:
+                    _, status = os.waitpid(ws.pid, 0)
+                    exit_code = os.waitstatus_to_exitcode(status)
+                    if ws.done_stats is None or exit_code != 0:
+                        if not ws.error_reported:
+                            detail = _describe_exit_status(
+                                ws.wid,
+                                ws.pid,
+                                exit_code,
+                                missing_done=(ws.done_stats is None),
+                            )
+                            if ws.active_nodeid:
+                                detail += f" while running {ws.active_nodeid}"
+                            elif ws.active_unit:
+                                detail += f" while processing {ws.active_unit}"
+                            self._emit_worker_crash(session, ws, detail)
+                    elif ws.buf and not ws.error_reported:
+                        detail = (
+                            f"Worker gw{ws.wid} (pid {ws.pid}) closed with "
+                            f"{len(ws.buf)} truncated trailing bytes on report pipe"
+                        )
+                        self._emit_worker_crash(session, ws, detail)
+            except KeyboardInterrupt:
+                active = [
+                    f"gw{ws.wid}={ws.active_nodeid or ws.active_unit}"
+                    for ws in workers
+                    if ws.active_nodeid or ws.active_unit
+                ]
+                if active:
+                    print(
+                        f"\n[django-fast] interrupted; active workers: {', '.join(active)}",
+                        flush=True,
+                    )
+                for ws in workers:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(ws.pid, signal.SIGTERM)
+                for ws in workers:
+                    if not ws.eof:
+                        with contextlib.suppress(KeyError, ValueError):
+                            sel.unregister(ws.r_fd)
+                        with contextlib.suppress(OSError):
+                            os.close(ws.r_fd)
+                        ws.eof = True
+                for ws in workers:
+                    with contextlib.suppress(ChildProcessError):
+                        os.waitpid(ws.pid, 0)
+                raise
+            finally:
+                sel.close()
 
-    def _init_worker(self, session: pytest.Session, wid: int) -> tuple[Path, object]:
+            self._worker_stats = [ws.done_stats for ws in workers if ws.done_stats is not None]
+            self._run_wall = time.perf_counter() - self.t_start
+            return True
+        finally:
+            if self.pf_config.ephemeral_db and self.pf_config.db_suffix:
+                connections.close_all()
+                with contextlib.suppress(Exception):
+                    drop_worker_databases(
+                        n_workers,
+                        db_suffix=self.pf_config.db_suffix,
+                        include_template=True,
+                    )
+
+    def _init_worker(
+        self, session: pytest.Session, wid: int, n_workers: int
+    ) -> tuple[Path, object]:
         from django.conf import settings
 
         gc.set_threshold(50000, 50, 50)
@@ -481,7 +738,12 @@ class PreForkRunner:
             if connections[alias].vendor != "postgresql":
                 continue
             has_pg = True
-            worker_db = f"{_base_test_db_name(alias)}_gw{wid}"
+            worker_db = worker_db_name(
+                alias,
+                wid,
+                db_suffix=self.pf_config.db_suffix,
+                n_workers=n_workers,
+            )
             cfg.setdefault("TEST", {})["NAME"] = worker_db
             connections[alias].settings_dict.setdefault("TEST", {})["NAME"] = worker_db
 
@@ -516,74 +778,84 @@ class PreForkRunner:
         self,
         session: pytest.Session,
         wid: int,
+        n_workers: int,
         w_fd: int,
         fail_cnt,
         claim_chunk,
     ) -> None:
-        wtmp, devnull = self._init_worker(session, wid)
-        maxfail = getattr(session.config.option, "maxfail", 0) or 0
-        passed = failed = skipped = errors = collected = 0
-        failures: list[tuple[str, str]] = []
+        wtmp: Path | None = None
+        devnull = None
+        exit_code = 0
+        passed = collected = 0
         durations: list[tuple[float, str]] = []
         item_durs: dict[str, float] = {}
         collect_wall = 0.0
-
-        def _hit_maxfail() -> bool:
-            return bool(maxfail and fail_cnt.value >= maxfail)
-
-        def _record_failure() -> None:
-            with fail_cnt.get_lock():
-                fail_cnt.value += 1
-
-        class _WorkerRecorder:
-            def pytest_collectreport(self, report: pytest.CollectReport) -> None:
-                nonlocal errors
-                if report.failed:
-                    errors += 1
-                    _record_failure()
-                    failures.append((f"{report.nodeid} [collect]", report.longreprtext))
-
-            def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-                nonlocal passed, failed, skipped, errors
-                item_durs[report.nodeid] = item_durs.get(report.nodeid, 0.0) + report.duration
-                if report.when == "call":
-                    if report.passed:
-                        passed += 1
-                    elif report.failed:
-                        failed += 1
-                        _record_failure()
-                        failures.append((report.nodeid, report.longreprtext))
-                    elif report.skipped:
-                        skipped += 1
-                elif report.failed:
-                    errors += 1
-                    _record_failure()
-                    failures.append((f"{report.nodeid} [{report.when}]", report.longreprtext))
-                elif report.skipped and report.when == "setup":
-                    skipped += 1
-                elif report.when == "teardown":
-                    durations.append((item_durs.pop(report.nodeid, 0.0), report.nodeid))
-
-        session.config.pluginmanager.register(_WorkerRecorder(), "_django_fast_recorder")
-
-        def _claim_timed() -> list[pytest.Item] | None:
-            nonlocal collect_wall, collected
-            if _hit_maxfail():
-                return None
-            t0 = time.perf_counter()
-            items = claim_chunk()
-            collect_wall += time.perf_counter() - t0
-            if items:
-                collected += len(items)
-            return items
-
         t_w0 = time.perf_counter()
+
         try:
+            wtmp, devnull = self._init_worker(session, wid, n_workers)
+            maxfail = getattr(session.config.option, "maxfail", 0) or 0
+            track_profile = self.pf_config.profile
+
+            def _hit_maxfail() -> bool:
+                return bool(maxfail and fail_cnt.value >= maxfail)
+
+            def _record_failure() -> None:
+                with fail_cnt.get_lock():
+                    fail_cnt.value += 1
+
+            class _WorkerReporter:
+                def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+                    if report.failed:
+                        _record_failure()
+                    if report.failed or report.skipped:
+                        data = session.config.hook.pytest_report_to_serializable(
+                            config=session.config, report=report
+                        )
+                        if data is not None:
+                            _write_frame(w_fd, ("collectreport", data))
+
+                def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+                    nonlocal passed
+                    if track_profile:
+                        item_durs[report.nodeid] = (
+                            item_durs.get(report.nodeid, 0.0) + report.duration
+                        )
+                        if report.when == "teardown":
+                            durations.append((item_durs.pop(report.nodeid, 0.0), report.nodeid))
+                    if report.when == "call" and report.passed and not hasattr(report, "wasxfail"):
+                        passed += 1
+                    elif report.failed and not hasattr(report, "wasxfail"):
+                        _record_failure()
+
+                    data = session.config.hook.pytest_report_to_serializable(
+                        config=session.config, report=report
+                    )
+                    if data is not None:
+                        _write_frame(w_fd, ("testreport", data))
+
+            session.config.pluginmanager.register(_WorkerReporter(), "_django_fast_recorder")
+
+            def _claim_timed() -> list[pytest.Item] | None:
+                nonlocal collect_wall, collected
+                if _hit_maxfail():
+                    return None
+                t0 = time.perf_counter()
+                unit_label, items = claim_chunk()
+                collect_wall += time.perf_counter() - t0
+                if items:
+                    collected += len(items)
+                    if unit_label:
+                        _write_frame(w_fd, ("unit", unit_label))
+                    _write_frame(w_fd, ("collected", len(items)))
+                return items
+
             cur = _claim_timed()
             while cur is not None:
                 for i, item in enumerate(cur):
                     if _hit_maxfail():
                         break
+                    _write_frame(w_fd, ("start", item.nodeid))
                     nxt = cur[i + 1] if i + 1 < len(cur) else session
                     item.ihook.pytest_runtest_protocol(item=item, nextitem=nxt)
                 cur = _claim_timed()
@@ -591,30 +863,45 @@ class PreForkRunner:
         except BaseException:
             import traceback
 
-            errors += 1
-            _record_failure()
-            failures.append((f"WORKER gw{wid} CRASH", traceback.format_exc()))
+            exit_code = 1
+            with contextlib.suppress(OSError):
+                _write_frame(
+                    w_fd,
+                    ("worker_error", f"WORKER gw{wid} CRASH:\n{traceback.format_exc()}"),
+                )
         finally:
-            connections.close_all()
-            shutil.rmtree(wtmp, ignore_errors=True)
-            devnull.close()
-            payload = pickle.dumps(
-                {
-                    "wid": wid,
-                    "wall": time.perf_counter() - t_w0,
-                    "collect_wall": collect_wall,
-                    "collected": collected,
-                    "passed": passed,
-                    "failed": failed,
-                    "skipped": skipped,
-                    "errors": errors,
-                    "failures": failures,
-                    "durations": durations,
-                }
-            )
-            with os.fdopen(w_fd, "wb") as wf:
-                wf.write(payload)
-            os._exit(0)
+            with contextlib.suppress(Exception):
+                connections.close_all()
+            if wtmp is not None:
+                shutil.rmtree(wtmp, ignore_errors=True)
+            if devnull is not None:
+                with contextlib.suppress(Exception):
+                    devnull.close()
+
+            cov_bytes = _extract_worker_coverage()
+            if cov_bytes:
+                with contextlib.suppress(OSError):
+                    _write_frame(w_fd, ("coverage", cov_bytes))
+
+            if exit_code == 0:
+                with contextlib.suppress(OSError):
+                    _write_frame(
+                        w_fd,
+                        (
+                            "done",
+                            {
+                                "wid": wid,
+                                "wall": time.perf_counter() - t_w0,
+                                "collect_wall": collect_wall,
+                                "collected": collected,
+                                "passed": passed,
+                                "durations": durations,
+                            },
+                        ),
+                    )
+            with contextlib.suppress(OSError):
+                os.close(w_fd)
+            os._exit(exit_code)
 
     def _run_item_worker(
         self,
@@ -624,16 +911,18 @@ class PreForkRunner:
         fail_cnt,
         wid: int,
         w_fd: int,
+        n_workers: int,
     ) -> None:
-        def _claim() -> list[pytest.Item] | None:
+        def _claim() -> tuple[str | None, list[pytest.Item] | None]:
             with next_idx.get_lock():
                 idx = next_idx.value
                 if idx >= len(groups):
-                    return None
+                    return None, None
                 next_idx.value = idx + 1
-            return groups[idx]
+            grp = groups[idx]
+            return (grp[0].nodeid if grp else None), grp
 
-        self._run_items_loop(session, wid, w_fd, fail_cnt, _claim)
+        self._run_items_loop(session, wid, n_workers, w_fd, fail_cnt, _claim)
 
     def _run_file_worker(
         self,
@@ -643,15 +932,17 @@ class PreForkRunner:
         fail_cnt,
         wid: int,
         w_fd: int,
+        n_workers: int,
     ) -> None:
-        def _claim_file_items() -> list[pytest.Item] | None:
+        def _claim_file_items() -> tuple[str | None, list[pytest.Item] | None]:
             while True:
                 with next_idx.get_lock():
                     idx = next_idx.value
                     if idx >= len(work_units):
-                        return None
+                        return None, None
                     next_idx.value = idx + 1
                 rel_path, shard, n_shards = work_units[idx]
+                _write_frame(w_fd, ("unit", rel_path))
                 items = list(session.perform_collect(args=[rel_path], genitems=True))
                 if not items:
                     continue
@@ -662,6 +953,6 @@ class PreForkRunner:
                     else:
                         items = items[shard::n_shards]
                 if items:
-                    return items
+                    return rel_path, items
 
-        self._run_items_loop(session, wid, w_fd, fail_cnt, _claim_file_items)
+        self._run_items_loop(session, wid, n_workers, w_fd, fail_cnt, _claim_file_items)

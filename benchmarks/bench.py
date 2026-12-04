@@ -153,13 +153,16 @@ def run_benchmarks(project_dir: Path, *, workers: int, include_xdist: bool) -> l
     single_sp_file = "app0/tests/test_01_models.py"
 
     # 1. Stock sequential (cold -> warm -> targeted warm)
+    # Note: pass --reuse-db alongside --create-db on cold runs so pytest-django
+    # still builds a brand-new DB from scratch (after _drop_test_databases) but
+    # preserves it at teardown for the immediately following --reuse-db warm run.
     _drop_test_databases(base_db)
     results.append(
         _run_case(
             project_dir,
             group="cold",
             label="stock pytest (1w)",
-            args=["-p", "no:django_fast", "--create-db"],
+            args=["-p", "no:django_fast", "--reuse-db", "--create-db"],
             fastmig=False,
         )
     )
@@ -212,7 +215,7 @@ def run_benchmarks(project_dir: Path, *, workers: int, include_xdist: bool) -> l
                 project_dir,
                 group="cold",
                 label=f"pytest-xdist (-n {workers})",
-                args=["-p", "no:django_fast", "-n", str(workers), "--create-db"],
+                args=["-p", "no:django_fast", "-n", str(workers), "--reuse-db", "--create-db"],
                 fastmig=False,
             )
         )
@@ -237,7 +240,48 @@ def run_benchmarks(project_dir: Path, *, workers: int, include_xdist: bool) -> l
                 )
             )
 
-    # 4. pytest-django-fast without fastmig (cold -> warm -> targeted warm)
+    # 4. pytest-django-fast fast reset alone (1w) and with pytest-xdist
+    _drop_test_databases(base_db)
+    results.append(
+        _run_case(
+            project_dir,
+            group="cold",
+            label="pytest-django-fast (1w, fast reset only)",
+            args=["--reuse-db", "--create-db"],
+            fastmig=False,
+        )
+    )
+    results.append(
+        _run_case(
+            project_dir,
+            group="warm",
+            label="pytest-django-fast --reuse-db (1w, fast reset)",
+            args=["--reuse-db"],
+            fastmig=False,
+        )
+    )
+    if has_xdist:
+        _drop_test_databases(base_db)
+        results.append(
+            _run_case(
+                project_dir,
+                group="cold",
+                label=f"pytest-xdist (-n {workers}) + pytest-django-fast",
+                args=["-n", str(workers), "--reuse-db", "--create-db"],
+                fastmig=False,
+            )
+        )
+        results.append(
+            _run_case(
+                project_dir,
+                group="warm",
+                label=f"pytest-xdist --reuse-db (-n {workers}) + fast reset",
+                args=["-n", str(workers), "--reuse-db"],
+                fastmig=False,
+            )
+        )
+
+    # 5. pytest-django-fast pre-fork without fastmig (cold -> warm -> targeted warm)
     _drop_test_databases(base_db)
     results.append(
         _run_case(

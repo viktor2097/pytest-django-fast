@@ -263,3 +263,68 @@ def test_install_fast_db_patches_without_kwargs_preserves_configured_options(tmp
             extra_fingerprint_paths=[],
             restart_identity=False,
         )
+
+
+def test_resolve_db_suffix_modes_and_pg_identifier_limit(tmp_path: Path):
+    import os
+
+    from pytest_django_fast.db_clone import _fit_pg_ident, resolve_db_suffix
+
+    assert resolve_db_suffix(None) == (None, False)
+    assert resolve_db_suffix("") == (None, False)
+
+    wt_a = tmp_path / "worktree-a"
+    wt_b = tmp_path / "worktree-b"
+    wt_a.mkdir()
+    wt_b.mkdir()
+    sfx_a1, eph_a = resolve_db_suffix("auto", rootpath=wt_a)
+    sfx_a2, _ = resolve_db_suffix("worktree", rootpath=wt_a)
+    sfx_b, _ = resolve_db_suffix("auto", rootpath=wt_b)
+    assert sfx_a1 == sfx_a2
+    assert sfx_a1 != sfx_b
+    assert sfx_a1.startswith("wt_")
+    assert eph_a is False
+
+    pid_sfx, eph_pid = resolve_db_suffix("ephemeral")
+    assert pid_sfx == f"pid_{os.getpid()}"
+    assert eph_pid is True
+
+    custom_sfx, eph_custom = resolve_db_suffix("Agent-01 / feature")
+    assert custom_sfx == "agent_01_feature"
+    assert eph_custom is False
+
+    with pytest.raises(ValueError, match="Invalid database suffix"):
+        resolve_db_suffix("///")
+
+    # Respects PostgreSQL's 63-byte NAMEDATALEN limit including _gw{N} suffix.
+    long_name = _fit_pg_ident("test_" + ("very_long_db_name_" * 4), "wt_12345678", reserve_bytes=5)
+    assert len(long_name.encode("utf-8")) + 5 <= 63
+
+
+def test_discover_work_units_falls_back_when_lastfailed_has_entries(tmp_path: Path):
+    (tmp_path / "test_a.py").write_text("def test_a(): pass\n")
+    cfg = _fake_pytest_config(tmp_path)
+    cfg.option.lf = True
+    cfg.cache = SimpleNamespace(get=lambda key, default=None: {"test_a.py::test_a": True})
+    assert discover_test_work_units(cfg, PreForkConfig(n_workers=2)) is None
+
+    # Empty lastfailed cache does not force fallback.
+    cfg.cache = SimpleNamespace(get=lambda key, default=None: {})
+    assert discover_test_work_units(cfg, PreForkConfig(n_workers=2)) is not None
+
+
+def test_describe_exit_status_formats_signals_codes_and_premature_exit():
+    import signal
+
+    from pytest_django_fast.prefork import _describe_exit_status
+
+    sig_msg = _describe_exit_status(2, 999, -int(signal.SIGKILL), missing_done=True)
+    assert "gw2" in sig_msg
+    assert "SIGKILL" in sig_msg
+
+    code_msg = _describe_exit_status(1, 888, 137, missing_done=True)
+    assert "gw1" in code_msg
+    assert "137" in code_msg
+
+    prem_msg = _describe_exit_status(0, 777, 0, missing_done=True)
+    assert "prematurely" in prem_msg

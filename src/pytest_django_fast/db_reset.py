@@ -49,6 +49,15 @@ _configured_extra_paths: tuple[Path, ...] = ()
 _configured_restart_identity: bool = False
 
 
+_VACUUM_NON_SNAP_MIN_BYTES = 64 * 1024
+_VACUUM_SNAP_MIN_BYTES = 64 * 1024
+_VACUUM_SNAP_BLOAT_FACTOR = 4
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _validate_ident(name: str) -> str:
     if not _IDENT_RE.match(name):
         raise ValueError(f"Invalid PostgreSQL schema identifier: {name!r}")
@@ -455,6 +464,82 @@ def drop_snapshot(conn) -> None:
         cursor.execute(f"DROP SCHEMA IF EXISTS {SNAPSHOT_SCHEMA} CASCADE")
 
 
+def vacuum_bloated_tables(
+    using: str = "default",
+    *,
+    extra_schemas: Sequence[str] | None = None,
+    min_bytes: int = _VACUUM_NON_SNAP_MIN_BYTES,
+) -> list[str]:
+    """Reclaim dead heap pages on bloated PostgreSQL tables once per session.
+
+    Because ``fast_reset_db`` clears dirty tables via ``DELETE FROM`` (avoiding
+    ``TRUNCATE ... CASCADE`` lock cascades across dense FK graphs) and
+    rolled-back savepoint tests also allocate pages, tables can accumulate dead
+    tuples when ``autovacuum=off`` is paired with ``--reuse-db``.
+
+    Running plain ``VACUUM`` outside a transaction shrinks empty bloated tables
+    all the way back to 0 bytes (restoring the ``pg_relation_size > 0`` fast
+    skip) and compacts bloated snapshot tables without acquiring FK cascade
+    locks or wiping seeded rows. Returns the list of vacuumed ``schema.table``
+    names.
+    """
+    conn = connections[using]
+    if conn.vendor != "postgresql":
+        return []
+    if conn.in_atomic_block or not conn.get_autocommit():
+        return []
+
+    schemas = _configured_extra_schemas if extra_schemas is None else tuple(extra_schemas)
+    extra_clause = ""
+    if schemas:
+        quoted = ", ".join(f"'{_validate_ident(s)}'" for s in schemas)
+        extra_clause = f" OR n.nspname IN ({quoted})"
+
+    snap_min = max(min_bytes, _VACUUM_SNAP_MIN_BYTES)
+    bloated: list[tuple[str, str]] = []
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT to_regclass('_test_snapshot._tables')")
+        if cursor.fetchone()[0] is None:
+            return []
+        cursor.execute(
+            f"""
+            SELECT n.nspname, c.relname
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN _test_snapshot._tables s
+              ON n.nspname = 'public' AND s.tbl = c.relname
+            WHERE c.relkind = 'r'
+              AND (
+                  (n.nspname = 'public' AND c.relname <> 'django_migrations' AND s.tbl IS NULL)
+                  {extra_clause}
+              )
+              AND pg_relation_size(c.oid, 'main') >= %s
+            UNION ALL
+            SELECT 'public'::name, c.relname
+            FROM _test_snapshot._tables s
+            JOIN pg_namespace n ON n.nspname = 'public'
+            JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.tbl AND c.relkind = 'r'
+            JOIN pg_namespace sn ON sn.nspname = '_test_snapshot'
+            JOIN pg_class sc
+              ON sc.relnamespace = sn.oid AND sc.relname = s.tbl AND sc.relkind = 'r'
+            WHERE pg_relation_size(c.oid, 'main') >= GREATEST(
+                pg_relation_size(sc.oid, 'main') * %s,
+                %s
+            )
+            """,
+            [min_bytes, _VACUUM_SNAP_BLOAT_FACTOR, snap_min],
+        )
+        bloated = [(str(sch), str(rel)) for sch, rel in cursor.fetchall()]
+
+    if not bloated:
+        return []
+
+    targets = ", ".join(f"{_quote_ident(sch)}.{_quote_ident(rel)}" for sch, rel in bloated)
+    with conn.cursor() as cursor:
+        cursor.execute(f"VACUUM {targets}")
+    return [f"{sch}.{rel}" for sch, rel in bloated]
+
+
 def fast_reset_db(
     using: str = "default",
     *,
@@ -516,9 +601,13 @@ def _install_keepdb_patch() -> None:
     original_serialize = BaseDatabaseCreation.serialize_db_to_string
 
     def fast_create_test_db(self, *args, **kwargs):
-        keepdb = bool(kwargs.get("keepdb", False))
-        if not keepdb and len(args) >= 4:
-            keepdb = bool(args[3])
+        verbosity = kwargs.get("verbosity", args[0] if len(args) >= 1 else 1)
+        has_serialize = "serialize" in kwargs or len(args) >= 3
+        serialize = kwargs.get("serialize", args[2] if len(args) >= 3 else None)
+        keepdb = bool(kwargs.get("keepdb", args[3] if len(args) >= 4 else False))
+
+        matched = False
+        needs_recreate = False
         if keepdb and self.connection.vendor == "postgresql":
             test_database_name = self._get_test_db_name()
             orig_name = self.connection.settings_dict["NAME"]
@@ -528,16 +617,36 @@ def _install_keepdb_patch() -> None:
                 self.connection.ensure_connection()
                 if db_matches_migrations(self.connection):
                     fast_reset_db(self.connection.alias)
+                    vacuum_bloated_tables(self.connection.alias)
+                    matched = True
                     return test_database_name
-                drop_snapshot(self.connection)
+                # The test DB exists but its fingerprint does not match the
+                # current working tree (or it has no snapshot). Drop and
+                # rebuild from scratch rather than migrating in place so
+                # switching back from a branch with extra migrations never
+                # stamps a stale schema as current and leftover rows from an
+                # interrupted run never get baked into _test_snapshot.
+                needs_recreate = True
             except Exception:
-                self.connection.close()
-                self.connection.settings_dict["NAME"] = orig_name
-            else:
-                self.connection.close()
-                self.connection.settings_dict["NAME"] = orig_name
+                # Database does not exist yet (or failed to connect/reset);
+                # let Django create or recreate it cleanly below.
+                pass
+            finally:
+                if not matched:
+                    self.connection.close()
+                    self.connection.settings_dict["NAME"] = orig_name
 
-        result = original_create_test_db(self, *args, **kwargs)
+        if needs_recreate:
+            recreate_kwargs: dict[str, object] = {
+                "verbosity": verbosity,
+                "autoclobber": True,
+                "keepdb": False,
+            }
+            if has_serialize:
+                recreate_kwargs["serialize"] = serialize
+            result = original_create_test_db(self, **recreate_kwargs)
+        else:
+            result = original_create_test_db(self, *args, **kwargs)
         if self.connection.vendor == "postgresql":
             # Invalidate any cached snapshot marker when Django recreated or
             # migrated the database from scratch.
