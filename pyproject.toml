@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pytest-django-fast"
+version = "0.1.0"
+description = "Fast PostgreSQL test resets, migration-fingerprint --reuse-db, and pre-fork parallel execution for pytest-django"
+readme = "README.md"
+license = "BSD-3-Clause"
+authors = [{ name = "Viktor Johansson" }]
+requires-python = ">=3.10"
+dependencies = [
+  "django>=4.2",
+  "pytest>=8.0",
+  "pytest-django>=4.8",
+]
+keywords = ["django", "pytest", "pytest-django", "postgresql", "testing", "performance", "prefork"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: Django",
+  "Framework :: Django :: 4.2",
+  "Framework :: Django :: 5.0",
+  "Framework :: Django :: 5.1",
+  "Framework :: Django :: 5.2",
+  "Framework :: Django :: 6.0",
+  "Framework :: Pytest",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/viktor2097/pytest-django-fast"
+Issues = "https://github.com/viktor2097/pytest-django-fast/issues"
+
+[project.entry-points.pytest11]
+django_fast = "pytest_django_fast.plugin"
+
+[project.optional-dependencies]
+dev = [
+  "psycopg[binary]>=3.1",
+  "ruff>=0.8",
+  "build>=1.2",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["pytest_django_fast*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 99
+extend-exclude = ["benchmarks/demo_project"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:django -p no:django_fast"

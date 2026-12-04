@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from pytest_django_fast.db_reset import configure_db_reset
+from pytest_django_fast.prefork import (
+    PreForkConfig,
+    discover_test_work_units,
+    parse_worker_count,
+)
+from pytest_django_fast.static_cache import (
+    clear_static_cache,
+    install_static_cache,
+    preload_static_dir,
+)
+
+
+def _fake_pytest_config(
+    root: Path,
+    *,
+    args: list[str] | None = None,
+    collectonly: bool = False,
+    ignore: list[str] | None = None,
+    ignore_glob: list[str] | None = None,
+    markexpr: str = "",
+    python_files: list[str] | None = None,
+    testpaths: list[str] | None = None,
+):
+    ini = {
+        "norecursedirs": [".git", "__pycache__", "node_modules"],
+        "python_files": python_files or ["test_*.py", "tests.py"],
+        "testpaths": testpaths or ["."],
+    }
+    return SimpleNamespace(
+        args=args or [],
+        rootpath=root,
+        invocation_params=SimpleNamespace(dir=root),
+        option=SimpleNamespace(
+            collectonly=collectonly,
+            ignore=ignore or [],
+            ignore_glob=ignore_glob or [],
+            markexpr=markexpr,
+        ),
+        getini=lambda key: ini.get(key, []),
+    )
+
+
+def test_parse_worker_count():
+    assert parse_worker_count("auto") >= 1
+    assert parse_worker_count("logical") >= 1
+    assert parse_worker_count("4") == 4
+    assert parse_worker_count("0") == 0
+    with pytest.raises(ValueError):
+        parse_worker_count("-1")
+
+
+def test_configure_db_reset_rejects_unsafe_schema_identifiers():
+    with pytest.raises(ValueError, match="Invalid PostgreSQL schema"):
+        configure_db_reset(extra_schemas=["bad; DROP TABLE x"])
+    configure_db_reset(extra_schemas=[])
+
+
+def test_discover_work_units_respects_ignores_priority_and_large_sharding(tmp_path: Path):
+    (tmp_path / "app_a").mkdir()
+    (tmp_path / "app_b").mkdir()
+    (tmp_path / "e2e").mkdir()
+
+    (tmp_path / "app_a" / "test_small.py").write_text("def test_a(): pass\n")
+    (tmp_path / "app_a" / "tests.py").write_text("def test_b(): pass\n")
+    (tmp_path / "app_a" / "helper.py").write_text("x = 1\n")
+    (tmp_path / "app_b" / "test_migration_flow.py").write_text("def test_m(): pass\n")
+    (tmp_path / "app_b" / "test_big.py").write_text("x = 1\n" * 500)
+    (tmp_path / "e2e" / "test_browser.py").write_text("def test_e2e(): pass\n")
+
+    cfg = _fake_pytest_config(tmp_path, ignore=["e2e"])
+    pf = PreForkConfig(
+        n_workers=4,
+        priority_patterns=("migration",),
+        shard_min_bytes=1000,
+        shard_count=4,
+    )
+    units = discover_test_work_units(cfg, pf)
+    assert units is not None
+
+    # Migration file sorts first; big file expands into 4 shards; helper & e2e excluded.
+    assert units[0] == ("app_b/test_migration_flow.py", 0, 1)
+    big_units = [u for u in units if u[0] == "app_b/test_big.py"]
+    assert big_units == [
+        ("app_b/test_big.py", 0, 4),
+        ("app_b/test_big.py", 1, 4),
+        ("app_b/test_big.py", 2, 4),
+        ("app_b/test_big.py", 3, 4),
+    ]
+    paths = {u[0] for u in units}
+    assert paths == {
+        "app_a/test_small.py",
+        "app_a/tests.py",
+        "app_b/test_migration_flow.py",
+        "app_b/test_big.py",
+    }
+
+
+def test_discover_work_units_returns_none_for_nodeids_collectonly_and_item_markers(
+    tmp_path: Path,
+):
+    (tmp_path / "test_one.py").write_text("def test_x(): pass\n")
+    (tmp_path / "e2e").mkdir()
+    (tmp_path / "e2e" / "test_ui.py").write_text("def test_ui(): pass\n")
+
+    pf = PreForkConfig(
+        n_workers=4,
+        item_level_paths=("e2e",),
+        item_level_markers=("e2e",),
+    )
+
+    assert discover_test_work_units(_fake_pytest_config(tmp_path, collectonly=True), pf) is None
+    assert (
+        discover_test_work_units(_fake_pytest_config(tmp_path, args=["test_one.py::test_x"]), pf)
+        is None
+    )
+    # Selecting `-m e2e` falls back to item-level collection; `-m "not e2e"` does not.
+    assert (
+        discover_test_work_units(_fake_pytest_config(tmp_path, ignore=["e2e"], markexpr="e2e"), pf)
+        is None
+    )
+    assert (
+        discover_test_work_units(
+            _fake_pytest_config(tmp_path, ignore=["e2e"], markexpr="not e2e"), pf
+        )
+        is not None
+    )
+    # Unignored item_level_paths directory triggers fallback.
+    assert discover_test_work_units(_fake_pytest_config(tmp_path), pf) is None
+
+
+def test_static_cache_serves_preloaded_bytes_and_preserves_subsequent_monkeypatch(
+    tmp_path: Path,
+):
+    from django.contrib.staticfiles.handlers import StaticFilesHandlerMixin
+    from django.http import HttpResponse
+    from django.test import RequestFactory
+
+    clear_static_cache()
+    dist = tmp_path / "dist"
+    (dist / "js").mkdir(parents=True)
+    (dist / "js" / "app.js").write_bytes(b"console.log('hi');")
+
+    cache = preload_static_dir(dist, url_prefix="/static/dist/")
+    assert "/static/dist/js/app.js" in cache
+
+    uninstall = install_static_cache(dist, url_prefix="/static/dist/")
+    try:
+        rf = RequestFactory()
+        dummy = StaticFilesHandlerMixin()
+
+        resp = dummy.serve(rf.get("/static/dist/js/app.js"))
+        assert resp.content == b"console.log('hi');"
+        assert "immutable" in resp["Cache-Control"]
+        assert "javascript" in resp["Content-Type"]
+
+        # Subsequent monkeypatch wraps our cached handler cleanly (e.g. latency tests).
+        intercepted: list[str] = []
+        wrapped = StaticFilesHandlerMixin.serve
+
+        def spy(self, request):
+            intercepted.append(request.path)
+            return wrapped(self, request)
+
+        StaticFilesHandlerMixin.serve = spy
+        try:
+            resp2 = dummy.serve(rf.get("/static/dist/js/app.js"))
+            assert resp2.content == b"console.log('hi');"
+            assert intercepted == ["/static/dist/js/app.js"]
+        finally:
+            StaticFilesHandlerMixin.serve = wrapped
+
+        # Non-cached URLs delegate to original serve.
+        assert isinstance(resp, HttpResponse)
+    finally:
+        uninstall()
+        clear_static_cache()
