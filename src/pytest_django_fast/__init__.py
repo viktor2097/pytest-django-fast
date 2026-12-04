@@ -12,7 +12,7 @@ from pytest_django_fast.db_reset import (
 )
 from pytest_django_fast.static_cache import install_static_cache, preload_static_dir
 
-__version__ = "0.1.0a1"
+__version__ = "0.1.0a2"
 
 __all__ = [
     "__version__",

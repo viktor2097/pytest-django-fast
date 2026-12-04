@@ -235,3 +235,31 @@ def test_unblock_django_db_supports_stash_key_and_legacy_global(monkeypatch):
     with _unblock_django_db(None):
         events.append("body:legacy")
     assert events == ["enter:legacy", "body:legacy", "exit:legacy"]
+
+
+def test_install_fast_db_patches_without_kwargs_preserves_configured_options(tmp_path: Path):
+    from pytest_django_fast import db_reset
+
+    sentinel = tmp_path / "extra.py"
+    sentinel.write_text("X = 1\n")
+    try:
+        db_reset.configure_db_reset(
+            extra_schemas=["_ftg9"],
+            extra_fingerprint_paths=[sentinel],
+            restart_identity=True,
+        )
+        # Re-entering without explicit config kwargs (as ensure_worker_databases
+        # does right before os.fork()) must NOT clobber configured options.
+        db_reset.install_fast_db_patches(
+            patch_keepdb=False,
+            patch_transactional_teardown=False,
+        )
+        assert db_reset._configured_extra_schemas == ("_ftg9",)
+        assert db_reset._configured_extra_paths == (sentinel.resolve(),)
+        assert db_reset._configured_restart_identity is True
+    finally:
+        db_reset.configure_db_reset(
+            extra_schemas=[],
+            extra_fingerprint_paths=[],
+            restart_identity=False,
+        )

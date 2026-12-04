@@ -13,9 +13,12 @@ PL/pgSQL block that:
    (``pg_relation_size(c.oid, 'main') > 0``) in a single catalog scan.
 2. Checks only tables recorded in ``_test_snapshot._tables`` for row count or
    content differences against their snapshot.
-3. Runs ``TRUNCATE ... CASCADE`` only on those dirty tables.
-4. Restores any snapshot table that was truncated (directly or via ``CASCADE``)
-   using ``INSERT INTO public.t SELECT * FROM _test_snapshot.t`` under
+3. Clears only those dirty tables using ``DELETE FROM`` under
+   ``session_replication_role = 'replica'`` (avoiding cascading
+   ``ACCESS EXCLUSIVE`` locks across dense foreign-key graphs; falling back to
+   ``TRUNCATE ... CASCADE`` only for tables with ``ENABLE ALWAYS`` triggers).
+4. Restores modified snapshot tables using
+   ``INSERT INTO public.t SELECT * FROM _test_snapshot.t`` under
    ``session_replication_role = 'replica'``.
 
 It also stores a content hash of all installed Django apps' migration files in
@@ -54,19 +57,26 @@ def _validate_ident(name: str) -> str:
 
 def configure_db_reset(
     *,
-    extra_schemas: Sequence[str] = (),
-    extra_fingerprint_paths: Sequence[str | Path] = (),
-    restart_identity: bool = False,
+    extra_schemas: Sequence[str] | None = None,
+    extra_fingerprint_paths: Sequence[str | Path] | None = None,
+    restart_identity: bool | None = None,
 ) -> None:
-    """Configure PostgreSQL reset behavior for the current test session."""
+    """Configure PostgreSQL reset behavior for the current test session.
+
+    Omitted (``None``) parameters leave previously configured values intact so
+    internal idempotent setup calls do not overwrite session configuration.
+    """
     global _configured_extra_schemas, _configured_extra_paths, _configured_restart_identity
     global _cached_fingerprint_key, _cached_fingerprint_val
 
-    _configured_extra_schemas = tuple(_validate_ident(s) for s in extra_schemas if s)
-    _configured_extra_paths = tuple(Path(p).resolve() for p in extra_fingerprint_paths if p)
-    _configured_restart_identity = bool(restart_identity)
-    _cached_fingerprint_key = None
-    _cached_fingerprint_val = None
+    if extra_schemas is not None:
+        _configured_extra_schemas = tuple(_validate_ident(s) for s in extra_schemas if s)
+    if extra_fingerprint_paths is not None:
+        _configured_extra_paths = tuple(Path(p).resolve() for p in extra_fingerprint_paths if p)
+        _cached_fingerprint_key = None
+        _cached_fingerprint_val = None
+    if restart_identity is not None:
+        _configured_restart_identity = bool(restart_identity)
 
 
 def clear_caches() -> None:
@@ -474,14 +484,15 @@ def install_fast_db_patches(
     *,
     patch_keepdb: bool = True,
     patch_transactional_teardown: bool = True,
-    extra_schemas: Sequence[str] = (),
-    extra_fingerprint_paths: Sequence[str | Path] = (),
-    restart_identity: bool = False,
+    extra_schemas: Sequence[str] | None = None,
+    extra_fingerprint_paths: Sequence[str | Path] | None = None,
+    restart_identity: bool | None = None,
 ) -> None:
     """Install fast ``--reuse-db`` and ``TransactionTestCase`` teardown patches.
 
-    Safe to call multiple times (idempotent). Non-PostgreSQL databases are left
-    untouched and fall through to Django's built-in implementations.
+    Safe to call multiple times (idempotent). Omitted (``None``) configuration
+    arguments preserve existing session settings. Non-PostgreSQL databases are
+    left untouched and fall through to Django's built-in implementations.
     """
     configure_db_reset(
         extra_schemas=extra_schemas,
