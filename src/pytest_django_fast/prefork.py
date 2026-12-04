@@ -376,6 +376,7 @@ class PreForkRunner:
             on_template_ready=lambda alias: session.config.hook.pytest_django_fast_template_ready(
                 config=session.config, alias=alias
             ),
+            pytest_config=session.config,
         )
         _prewarm_parent(session.config, self.pf_config)
 

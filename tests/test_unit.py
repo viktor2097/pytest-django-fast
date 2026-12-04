@@ -139,6 +139,11 @@ def test_discover_work_units_returns_none_for_nodeids_collectonly_and_item_marke
 def test_static_cache_serves_preloaded_bytes_and_preserves_subsequent_monkeypatch(
     tmp_path: Path,
 ):
+    from django.conf import settings
+
+    if not settings.configured:
+        settings.configure(DEFAULT_CHARSET="utf-8")
+
     from django.contrib.staticfiles.handlers import StaticFilesHandlerMixin
     from django.http import HttpResponse
     from django.test import RequestFactory
@@ -182,3 +187,51 @@ def test_static_cache_serves_preloaded_bytes_and_preserves_subsequent_monkeypatc
     finally:
         uninstall()
         clear_static_cache()
+
+
+def test_unblock_django_db_supports_stash_key_and_legacy_global(monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    from pytest_django_fast.db_clone import _unblock_django_db
+
+    events: list[str] = []
+
+    class FakeBlocker:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        @contextlib.contextmanager
+        def unblock(self):
+            events.append(f"enter:{self.label}")
+            try:
+                yield
+            finally:
+                events.append(f"exit:{self.label}")
+
+    # pytest-django >= 4.11 stores the blocker on config.stash[blocking_manager_key]
+    key = pytest.StashKey()
+    fake_plugin = types.SimpleNamespace(blocking_manager_key=key)
+    fake_pkg = types.SimpleNamespace(plugin=fake_plugin)
+    monkeypatch.setitem(sys.modules, "pytest_django", fake_pkg)
+    monkeypatch.setitem(sys.modules, "pytest_django.plugin", fake_plugin)
+
+    stash = pytest.Stash()
+    stash[key] = FakeBlocker("stash")
+    cfg = types.SimpleNamespace(stash=stash)
+
+    with _unblock_django_db(cfg):
+        events.append("body:stash")
+    assert events == ["enter:stash", "body:stash", "exit:stash"]
+
+    # Older pytest-django exposed module-level _blocking_manager
+    events.clear()
+    legacy_plugin = types.SimpleNamespace(_blocking_manager=FakeBlocker("legacy"))
+    legacy_pkg = types.SimpleNamespace(plugin=legacy_plugin)
+    monkeypatch.setitem(sys.modules, "pytest_django", legacy_pkg)
+    monkeypatch.setitem(sys.modules, "pytest_django.plugin", legacy_plugin)
+
+    with _unblock_django_db(None):
+        events.append("body:legacy")
+    assert events == ["enter:legacy", "body:legacy", "exit:legacy"]

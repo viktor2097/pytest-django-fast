@@ -65,6 +65,7 @@ def ensure_worker_databases(
     create_db: bool = False,
     aliases: Sequence[str] | None = None,
     on_template_ready: Callable[[str], None] | None = None,
+    pytest_config: Any = None,
 ) -> None:
     """Ensure ``<test_db>_gw0..gw{n_workers - 1}`` exist for PostgreSQL aliases.
 
@@ -99,6 +100,7 @@ def ensure_worker_databases(
             n_workers=n_workers,
             create_db=create_db,
             on_template_ready=on_template_ready,
+            pytest_config=pytest_config,
         )
 
 
@@ -109,6 +111,7 @@ def _ensure_alias_worker_dbs(
     n_workers: int,
     create_db: bool,
     on_template_ready: Callable[[str], None] | None,
+    pytest_config: Any = None,
 ) -> None:
     from django.conf import settings
 
@@ -130,7 +133,7 @@ def _ensure_alias_worker_dbs(
             return
 
         # Make sure the template test DB is migrated and snapshotted.
-        with _unblock_django_db():
+        with _unblock_django_db(pytest_config):
             conn.close()
             conn.creation.create_test_db(verbosity=0, autoclobber=True, keepdb=not create_db)
             ensure_snapshot(alias)
@@ -177,12 +180,27 @@ def _ensure_alias_worker_dbs(
 
 
 @contextlib.contextmanager
-def _unblock_django_db():
-    """Unblock pytest-django's database blocker when active."""
+def _unblock_django_db(pytest_config: Any = None):
+    """Unblock pytest-django's database blocker when active.
+
+    Supports both ``pytest-django`` >=4.11 (``config.stash[blocking_manager_key]``)
+    and earlier releases (module-level ``_blocking_manager``).
+    """
     try:
-        from pytest_django.plugin import _blocking_manager
+        from pytest_django import plugin as _pjd_plugin
     except ImportError:
         yield
         return
-    with _blocking_manager.unblock():
+
+    manager = None
+    blocking_key = getattr(_pjd_plugin, "blocking_manager_key", None)
+    if pytest_config is not None and blocking_key is not None:
+        manager = pytest_config.stash.get(blocking_key, None)
+    if manager is None:
+        manager = getattr(_pjd_plugin, "_blocking_manager", None)
+    if manager is None:
+        yield
+        return
+
+    with manager.unblock():
         yield
